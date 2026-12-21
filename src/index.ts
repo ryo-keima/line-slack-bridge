@@ -1,6 +1,7 @@
 import type { Env } from "./env";
 import { handleLineWebhook } from "./line";
 import { handleSlackEvents } from "./slack-events";
+import { handleSlackInteractions } from "./slack-interactions";
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -12,6 +13,9 @@ export default {
     }
     if (request.method === "POST" && pathname === "/slack/events") {
       return handleSlackEvents(request, env, ctx);
+    }
+    if (request.method === "POST" && pathname === "/slack/interactions") {
+      return handleSlackInteractions(request, env, ctx);
     }
     return new Response("not found", { status: 404 });
   },

@@ -129,42 +129,61 @@ describe("filtering", () => {
   });
 });
 
-describe("sending", () => {
-  it("pushes a group channel top-level message with a deterministic retry key", async () => {
+describe("posting never sends", () => {
+  it("posts a button in the message thread and does not push to LINE", async () => {
     await send(payload({ text: "こんにちは" }), groupKv());
-    expect(pushes()).toHaveLength(1);
-    const p = pushes()[0];
-    expect(p.headers.authorization).toBe("Bearer line-access-token");
-    expect(JSON.parse(p.body as string)).toEqual({ to: "Cgroup0000000001", messages: [{ type: "text", text: "こんにちは" }] });
-    const key = p.headers["x-line-retry-key"];
-    expect(key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    expect(key).toBe(await uuidFromString("Ev1"));
+    expect(pushes()).toHaveLength(0);
+    expect(slack("reactions.add")).toHaveLength(0);
+    const posts = slack("chat.postMessage");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({ channel: GROUP_CH, thread_ts: "100.1" });
+    expect(String(posts[0].text)).toContain("まだ送っていません");
+    const blocks = posts[0].blocks as Array<{ type: string; elements?: Array<Record<string, unknown>> }>;
+    const buttons = blocks.find((b) => b.type === "actions")?.elements ?? [];
+    expect(buttons.map((b) => b.action_id)).toEqual(["line_send", "line_discard"]);
+    expect(buttons[0].style).toBe("primary");
+    expect(JSON.parse(buttons[0].value as string)).toEqual({ c: GROUP_CH, ts: "100.1" });
   });
-  it("pushes to a room target", async () => {
-    const kv = new MemoryKV();
-    kv.store.set(`slack-channel-target:${GROUP_CH}`, JSON.stringify({ type: "room", id: "Rroom1" }));
-    await send(payload({}), kv);
-    expect(JSON.parse(pushes()[0].body as string).to).toBe("Rroom1");
-  });
-  it("pushes a thread reply inside a group channel to the group", async () => {
+  it("uses the thread parent as thread_ts and keeps it in the button value", async () => {
     await send(payload({ thread_ts: "90.0" }), groupKv());
-    expect(JSON.parse(pushes()[0].body as string).to).toBe("Cgroup0000000001");
+    const post = slack("chat.postMessage")[0];
+    expect(post.thread_ts).toBe("90.0");
+    const blocks = post.blocks as Array<{ elements?: Array<{ value?: string }> }>;
+    expect(JSON.parse(blocks[1].elements?.[0].value as string)).toEqual({ c: GROUP_CH, ts: "100.1", t: "90.0" });
   });
-  it("pushes an inbox thread reply to the user from slack-thread-target", async () => {
+  it("posts a button for an inbox thread reply with a known target", async () => {
     await send(payload({ channel: INBOX, thread_ts: "50.5" }), groupKv({ "slack-thread-target:50.5": "Uline123" }));
-    expect(JSON.parse(pushes()[0].body as string).to).toBe("Uline123");
+    expect(slack("chat.postMessage")).toHaveLength(1);
+    expect(pushes()).toHaveLength(0);
   });
-  it("sends the same text again only once for the same event_id (dedupe)", async () => {
+  it("stores draft-button with a 7 day TTL", async () => {
+    const kv = groupKv();
+    await send(payload({}), kv);
+    const put = kv.puts.find((p) => p.key === `draft-button:${GROUP_CH}:100.1`);
+    expect(put?.value).toBe("9.9");
+    expect(put?.opts).toEqual({ expirationTtl: 60 * 60 * 24 * 7 });
+  });
+  it("posts one button for a redelivered event_id", async () => {
     const kv = groupKv();
     await send(payload({}), kv);
     await send(payload({}), kv);
-    expect(pushes()).toHaveLength(1);
+    expect(slack("chat.postMessage")).toHaveLength(1);
   });
-  it("converts mrkdwn and truncates", async () => {
-    await send(payload({ text: "see <https://x.example/a|docs> &amp; <https://y.example> &lt;ok&gt; <@U1>" }), groupKv());
-    expect(JSON.parse(pushes()[0].body as string).messages[0].text).toBe("see docs (https://x.example/a) & https://y.example <ok> <@U1>");
+  it("with files and text still offers the button; with files only just notes them", async () => {
+    await send(payload({ subtype: "file_share", files: [{ id: "F1" }] }), groupKv());
+    expect(slack("chat.postMessage")[0].blocks).toBeDefined();
+    calls.length = 0;
+    await send(payload({ subtype: "file_share", files: [{ id: "F1" }], text: "" }, "Ev9"), groupKv());
+    const posts = slack("chat.postMessage");
+    expect(posts).toHaveLength(1);
+    expect(posts[0].text).toBe("（ファイルはLINEに送っていません）");
+    expect(posts[0].blocks).toBeUndefined();
+    expect(pushes()).toHaveLength(0);
   });
-  it("slackToLineText: bare links, channels, specials, truncation at 5000", () => {
+});
+
+describe("slackToLineText", () => {
+  it("bare links, channels, specials, truncation at 5000", () => {
     expect(slackToLineText("<#C1|general> <!here> <mailto:a@b.c|a@b.c>")).toBe("#general @here a@b.c");
     const long = slackToLineText("あ".repeat(6000));
     expect(Array.from(long)).toHaveLength(5000);
@@ -173,65 +192,154 @@ describe("sending", () => {
   });
 });
 
-describe("feedback", () => {
-  it("adds a check reaction on success", async () => {
-    await send(payload({}), groupKv());
-    expect(slack("reactions.add")).toEqual([{ channel: GROUP_CH, timestamp: "100.1", name: "white_check_mark" }]);
-    expect(slack("chat.postMessage")).toHaveLength(0);
+async function press(
+  actionId: string,
+  value: unknown,
+  kv: MemoryKV,
+  opts: { user?: string; sig?: string | null; secret?: string } = {},
+) {
+  const payloadJson = JSON.stringify({
+    type: "block_actions",
+    user: { id: opts.user ?? OWNER },
+    container: { channel_id: (value as { c: string }).c, message_ts: "200.2" },
+    actions: [{ action_id: actionId, value: JSON.stringify(value) }],
   });
-  it("adds x and replies in the thread with the LINE status on failure", async () => {
+  const body = new URLSearchParams({ payload: payloadJson }).toString();
+  const ts = String(Math.floor(Date.now() / 1000));
+  const headers: Record<string, string> = { "X-Slack-Request-Timestamp": ts, "content-type": "application/x-www-form-urlencoded" };
+  const sig = opts.sig === undefined ? await signSlack(body, ts, opts.secret) : opts.sig;
+  if (sig !== null) headers["X-Slack-Signature"] = sig;
+  const { ctx, flush } = makeCtx();
+  const res = await worker.fetch(new Request("https://bridge.example/slack/interactions", { method: "POST", body, headers }), makeEnv(kv), ctx);
+  await flush();
+  return res;
+}
+
+describe("interactions", () => {
+  let latest: { ok: boolean; messages?: unknown[]; error?: string };
+  const fetched = () => calls.filter((c) => /conversations\.(history|replies)$/.test(c.url));
+  beforeEach(() => {
+    latest = { ok: true, messages: [{ ts: "100.1", text: "edited text" }] };
+    calls = stubFetch((c) => {
+      if (c.url === PUSH_URL) return new Response(JSON.stringify(pushBody), { status: pushStatus });
+      if (c.url.endsWith("/message/quota/consumption")) return { totalUsage: usage };
+      if (c.url.endsWith("/message/quota")) return quota;
+      if (/conversations\.(history|replies)$/.test(c.url)) return latest;
+      return { ok: true, ts: "9.9" };
+    });
+  });
+  const V = { c: GROUP_CH, ts: "100.1" };
+
+  it("rejects a bad or missing signature", async () => {
+    expect((await press("line_send", V, groupKv(), { secret: "other" })).status).toBe(401);
+    expect((await press("line_send", V, groupKv(), { sig: null })).status).toBe(401);
+    expect(pushes()).toHaveLength(0);
+  });
+  it("lets only the owner press: others get an ephemeral and nothing is sent", async () => {
+    const res = await press("line_send", V, groupKv(), { user: "U0OTHER" });
+    expect(res.status).toBe(200);
+    expect(pushes()).toHaveLength(0);
+    expect(fetched()).toHaveLength(0);
+    expect(slack("chat.postEphemeral")).toEqual([{ channel: GROUP_CH, user: "U0OTHER", text: "送信できるのはオーナーだけです。" }]);
+    expect(slack("chat.update")).toHaveLength(0);
+  });
+  it("ignores unrelated actions", async () => {
+    await press("something_else", V, groupKv());
+    expect(calls).toHaveLength(0);
+  });
+  it("sends the LATEST text fetched from Slack, with a deterministic retry key", async () => {
+    await press("line_send", V, groupKv());
+    expect(pushes()).toHaveLength(1);
+    const p = pushes()[0];
+    expect(JSON.parse(p.body as string)).toEqual({ to: "Cgroup0000000001", messages: [{ type: "text", text: "edited text" }] });
+    expect(p.headers["x-line-retry-key"]).toBe(await uuidFromString(`${GROUP_CH}:100.1`));
+    const f = fetched()[0];
+    expect(f.url).toMatch(/conversations\.history$/);
+    expect(f.headers["content-type"]).toBe("application/x-www-form-urlencoded");
+    expect(f.headers.authorization).toBe("Bearer xoxb-test");
+    const q = new URLSearchParams(f.body);
+    expect(Object.fromEntries(q)).toMatchObject({ channel: GROUP_CH, oldest: "100.1", latest: "100.1", inclusive: "true", limit: "1" });
+  });
+  it("on success reacts, updates the button message without actions, and checks quota", async () => {
+    usage = 160;
+    await press("line_send", V, groupKv());
+    expect(slack("reactions.add")).toEqual([{ channel: GROUP_CH, timestamp: "100.1", name: "white_check_mark" }]);
+    const upd = slack("chat.update")[0];
+    expect(upd).toMatchObject({ channel: GROUP_CH, ts: "200.2" });
+    expect(String(upd.text)).toMatch(/^✅ LINEに送信しました（\d\d:\d\d）。送信後にSlackで編集しても、LINEには反映されません。$/);
+    expect(JSON.stringify(upd.blocks)).not.toContain("actions");
+    expect(slack("chat.postMessage").some((b) => String(b.text).startsWith("LINEの送信数が今月"))).toBe(true);
+  });
+  it("uses conversations.replies for thread messages and picks the matching ts", async () => {
+    latest = { ok: true, messages: [{ ts: "90.0", text: "parent" }, { ts: "100.1", text: "reply edited" }] };
+    await press("line_send", { ...V, t: "90.0" }, groupKv());
+    const f = fetched()[0];
+    expect(f.url).toMatch(/conversations\.replies$/);
+    expect(Object.fromEntries(new URLSearchParams(f.body))).toMatchObject({ channel: GROUP_CH, ts: "90.0", oldest: "100.1", latest: "100.1", inclusive: "true" });
+    expect(JSON.parse(pushes()[0].body as string).messages[0].text).toBe("reply edited");
+  });
+  it("sends an inbox thread reply to the user", async () => {
+    latest = { ok: true, messages: [{ ts: "50.5", text: "p" }, { ts: "100.1", text: "hi user" }] };
+    await press("line_send", { c: INBOX, ts: "100.1", t: "50.5" }, groupKv({ "slack-thread-target:50.5": "Uline123" }));
+    expect(JSON.parse(pushes()[0].body as string)).toEqual({ to: "Uline123", messages: [{ type: "text", text: "hi user" }] });
+  });
+  it("converts mrkdwn in the latest text", async () => {
+    latest = { ok: true, messages: [{ ts: "100.1", text: "see <https://x.example/a|docs> &amp; <https://y.example> &lt;ok&gt;" }] };
+    await press("line_send", V, groupKv());
+    expect(JSON.parse(pushes()[0].body as string).messages[0].text).toBe("see docs (https://x.example/a) & https://y.example <ok>");
+  });
+  it("does not push twice on a second press", async () => {
+    const kv = groupKv();
+    await press("line_send", V, kv);
+    await press("line_send", V, kv);
+    expect(pushes()).toHaveLength(1);
+    expect(kv.puts.find((p) => p.key === `draft-sent:${GROUP_CH}:100.1`)?.opts).toEqual({ expirationTtl: 60 * 60 * 24 * 30 });
+    expect(slack("chat.update")).toHaveLength(2);
+  });
+  it("on failure clears the key, marks x, shows the error and keeps the buttons", async () => {
     pushStatus = 429;
     pushBody = { message: "You have reached your monthly limit." };
-    await send(payload({}), groupKv());
-    expect(slack("reactions.add")).toEqual([{ channel: GROUP_CH, timestamp: "100.1", name: "x" }]);
-    const reply = slack("chat.postMessage")[0];
-    expect(reply.thread_ts).toBe("100.1");
-    expect(String(reply.text)).toContain("429");
-    expect(String(reply.text)).toContain("You have reached your monthly limit.");
-  });
-  it("treats 409 (retry key already accepted) as success", async () => {
-    pushStatus = 409;
-    await send(payload({}), groupKv());
-    expect(slack("reactions.add")[0].name).toBe("white_check_mark");
-  });
-  it("sends the text and notes unsent files", async () => {
-    await send(payload({ subtype: "file_share", files: [{ id: "F1" }] }), groupKv());
-    expect(pushes()).toHaveLength(1);
-    expect(slack("reactions.add")[0].name).toBe("white_check_mark");
-    expect(String(slack("chat.postMessage")[0].text)).toBe("（ファイルはLINEに送っていません）");
-  });
-  it("only notes files when there is no text", async () => {
-    await send(payload({ subtype: "file_share", files: [{ id: "F1" }], text: "" }), groupKv());
-    expect(pushes()).toHaveLength(0);
-    expect(slack("chat.postMessage")).toHaveLength(1);
-  });
-});
-
-describe("quota warning", () => {
-  it("warns once per month at >= 80%", async () => {
-    usage = 160;
     const kv = groupKv();
-    await send(payload({}, "Ev1"), kv);
-    await send(payload({}, "Ev2"), kv);
-    const warns = slack("chat.postMessage").filter((b) => String(b.text).startsWith("LINEの送信数が今月"));
-    expect(warns).toHaveLength(1);
-    expect(warns[0]).toMatchObject({ channel: INBOX, text: "LINEの送信数が今月 160/200 通になりました" });
-    const put = kv.puts.find((p) => p.key.startsWith("line-quota-warned:"));
-    expect(put?.key).toMatch(/^line-quota-warned:\d{4}-\d{2}$/);
-    expect(put?.opts).toEqual({ expirationTtl: 60 * 60 * 24 * 40 });
+    await press("line_send", V, kv);
+    expect(kv.store.has(`draft-sent:${GROUP_CH}:100.1`)).toBe(false);
+    expect(slack("reactions.add")).toEqual([{ channel: GROUP_CH, timestamp: "100.1", name: "x" }]);
+    const upd = slack("chat.update")[0];
+    expect(String(upd.text)).toContain("429");
+    expect(String(upd.text)).toContain("You have reached your monthly limit.");
+    expect(String(upd.text)).toContain("今月の送信上限");
+    expect(JSON.stringify(upd.blocks)).toContain("line_send");
+    expect(JSON.stringify(upd.blocks)).toContain("line_discard");
+    // retry works
+    pushStatus = 200;
+    await press("line_send", V, kv);
+    expect(pushes()).toHaveLength(2);
+    expect(slack("reactions.add")[1].name).toBe("white_check_mark");
   });
-  it("does not warn below 80% or on an unlimited plan", async () => {
-    usage = 159;
-    await send(payload({}, "Ev1"), groupKv());
-    quota = { type: "none" };
-    usage = 999;
-    await send(payload({}, "Ev2"), groupKv());
-    expect(slack("chat.postMessage")).toHaveLength(0);
+  it("treats 409 as success", async () => {
+    pushStatus = 409;
+    await press("line_send", V, groupKv());
+    expect(slack("reactions.add")[0].name).toBe("white_check_mark");
   });
-  it("does not check quota after a failed push", async () => {
-    pushStatus = 500;
-    await send(payload({}), groupKv());
-    expect(calls.some((c) => c.url.includes("/message/quota"))).toBe(false);
+  it("discard updates the message and does not push or fetch", async () => {
+    await press("line_discard", V, groupKv());
+    expect(pushes()).toHaveLength(0);
+    expect(fetched()).toHaveLength(0);
+    const upd = slack("chat.update")[0];
+    expect(upd.text).toBe("送信しませんでした。");
+    expect(JSON.stringify(upd.blocks)).not.toContain("actions");
+  });
+  it("does not send when the original message was deleted, and clears the key", async () => {
+    latest = { ok: true, messages: [] };
+    const kv = groupKv();
+    await press("line_send", V, kv);
+    expect(pushes()).toHaveLength(0);
+    expect(kv.store.has(`draft-sent:${GROUP_CH}:100.1`)).toBe(false);
+    expect(String(slack("chat.update")[0].text)).toBe("元のメッセージが見つからないため送れませんでした（削除された可能性があります）。");
+  });
+  it("notes files when the latest message has files and no text", async () => {
+    latest = { ok: true, messages: [{ ts: "100.1", text: "", files: [{ id: "F1" }] }] };
+    await press("line_send", V, groupKv());
+    expect(pushes()).toHaveLength(0);
   });
 });
 
