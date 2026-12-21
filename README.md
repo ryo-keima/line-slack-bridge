@@ -16,7 +16,8 @@ LINE グループ ─▶        〃                                   │       
 | エンドポイント | 用途 |
 | --- | --- |
 | `POST /line/webhook` | LINE Webhook を受け取り Slack へ転送 |
-| `POST /slack/events` | Slack Events API。オーナーの投稿を LINE へ送る |
+| `POST /slack/events` | Slack Events API。オーナーの投稿に「送信」ボタンを付ける |
+| `POST /slack/interactions` | Slack のボタン操作。「送信」が押されたときだけ LINE へ送る |
 | `GET /health` | ヘルスチェック（`ok`） |
 
 - 表示: `表示名（LINE）` として、LINE のプロフィール画像つきで投稿します。プロフィールが取れないときは userId を名前にします。
@@ -106,19 +107,29 @@ Settings > Environments に `production` を作ります。Required reviewers �
 
 ## Slack から LINE へ送る
 
-オーナー（`SLACK_OWNER_USER_ID`）が Slack に書いたメッセージを、LINE の Push API（`POST /v2/bot/message/push`）で送ります。LINE 側では公式アカウント（KNOXIA）の発言として表示され、オーナー個人の名前にはなりません。
+オーナー（`SLACK_OWNER_USER_ID`）が Slack に書いたメッセージを、オーナーが「送信」ボタンを押したときだけ、LINE の Push API（`POST /v2/bot/message/push`）で送ります。LINE 側では公式アカウント（KNOXIA）の発言として表示され、オーナー個人の名前にはなりません。
+
+### 送信の流れ
+
+1. 対応するチャンネル（`#line-<グループ名>`、または `#line-inbox` のユーザーごとのスレッド）にオーナーが投稿しても、**投稿しただけでは LINE へ送りません**。
+2. Bot が、その投稿のスレッドに「LINEへはまだ送っていません。文面はこのメッセージを編集して直せます。…」というメッセージと、「送信」「送らない」のボタンを出します。Claude などがオーナーとして下書きを投稿したときの誤送信を防ぐための仕組みです。
+3. 送信前は、Slack の元の投稿を自由に編集できます。
+4. 「送信」を押した時点の**最新の本文**を Slack から取り直して、LINE へ送ります（投稿時の本文ではありません）。「送らない」を押すと送らずに終わります。
+5. 押せるのはオーナーだけです。ほかの人が押すと「送信できるのはオーナーだけです。」と本人にだけ表示します。
+6. 二重に押しても 1 回しか送りません（KV `draft-sent:{channelId}:{ts}`（30 日）と、LINE の `X-Line-Retry-Key` の両方で防ぎます）。
+7. 送信後に Slack で編集しても、LINE には反映されません。送れたら元の投稿に ✅ を付け、ボタンのメッセージを「✅ LINEに送信しました（HH:MM）」に変えます。失敗したら ❌ を付け、ボタンのメッセージにエラーを出して、ボタンを残します（そのまま再送できます）。元の投稿が消えていたときは送りません。
 
 ### 仕組み
 
 - Slack の Events API が `POST /slack/events` を呼びます。`X-Slack-Signature`（v0、`SLACK_SIGNING_SECRET`）を検証し、5 分より古い・先のタイムスタンプは 401 です。`url_verification` には challenge を返します。`X-Slack-Retry-Num` 付きの再送は無視します。
-- 送る条件は、`message` イベントで、`bot_id` が無く、`subtype` が無い（ファイル付きの `file_share` は可）、かつ投稿者が `SLACK_OWNER_USER_ID` であることです。このWorker 自身の投稿・編集・参加通知・オーナー以外の投稿は送りません。
+- 送る条件は、`message` イベントで、`bot_id` が無く、`subtype` が無い（ファイル付きの `file_share` は可）、かつ投稿者が `SLACK_OWNER_USER_ID` であることです。このWorker 自身の投稿・編集・参加通知・オーナー以外の投稿にはボタンを出しません。ボタン操作は `POST /slack/interactions`（`application/x-www-form-urlencoded` の `payload`）で受け、同じ署名検証をします。
 - 送り先:
   - グループ / ルームのチャンネル（`#line-<グループ名>`）: そのグループへ送ります。スレッドの返信も同じグループへ送ります。対応は KV `slack-channel-target:{channelId}` → `{type: "group"|"room", id}`（TTL なし）で持ちます。チャンネル作成時に保存し、すでにある対応は、次にそのグループのメッセージが届いたときに自動で補います。
   - `#line-inbox`: ユーザーごとのスレッドへの返信だけ、その人へ 1 対 1 で送ります（KV `slack-thread-target:{親のts}` → userId、7 日）。最上位の投稿は送りません。親投稿から 7 日たったスレッドには送れません。
   - 対応のないチャンネルは何もしません（ログのみ）。
 - 本文: Slack の記法を平文にして送ります。`<url|表示>` は `表示 (url)`、`<url>` は `url`、`&amp; &lt; &gt;` は元の文字へ戻します。`<@U...>` のメンションはそのままです。5,000 文字を超えた分は「…」で切ります。
-- 結果の表示: 送れたら Slack のメッセージに ✅（`white_check_mark`）を付けます。失敗したら ❌（`x`）を付け、スレッドに LINE のステータスとメッセージ（例: 429 は今月の上限）を返信します。ファイル付きの投稿は、本文だけ送り、スレッドに「（ファイルはLINEに送っていません）」と返信します。
-- 二重送信の防止: Slack の `event_id` から決めた UUID を `X-Line-Retry-Key` に付けます（同じイベントが再送されても LINE が 1 通しか送りません）。KV `slack-seen:{event_id}`（1 日）でも重複を除きます。
+- 結果の表示: 上の「送信の流れ」のとおりです。失敗の表示には LINE のステータスとメッセージ（例: 429 は今月の上限）を含めます。ファイル付きの投稿は、本文だけ送り、スレッドに「（ファイルはLINEに送っていません）」と返信します。本文が空でファイルだけの投稿は、ボタンを出さずにこの返信だけをします。
+- 二重送信の防止: `{channelId}:{ts}` から決めた UUID を `X-Line-Retry-Key` に付けます。KV `draft-sent:{channelId}:{ts}` を送る前に書き、失敗したら消します。イベントの再送は KV `slack-seen:{event_id}`（1 日）で除き、ボタンは 1 投稿に 1 つだけ出します。
 - ループしない理由: LINE は Push API で送ったメッセージを Webhook に返しません。また、このWorker の Slack 投稿は `bot_id` 付きなので、Slack → LINE では無視します。目印の保存は要りません。
 - 送信数の確認: 送れるたびに `GET /v2/bot/message/quota` と `.../quota/consumption` を見ます。上限のあるプランで今月の送信数が 80% 以上になったら、`#line-inbox` に「LINEの送信数が今月 {使用}/{上限} 通になりました」を月に 1 回だけ投稿します（KV `line-quota-warned:{YYYY-MM}`、日本時間、40 日。投稿済みの月は API を呼びません）。
 
@@ -130,18 +141,19 @@ Settings > Environments に `production` を作ります。Required reviewers �
 
 ### セットアップ
 
-1. Slack アプリを更新します。<https://api.slack.com/apps> でアプリを開き、App Manifest に [slack-app-manifest.yaml](slack-app-manifest.yaml) を貼って保存します（スコープ `groups:history`・`channels:history`・`reactions:write` と Event Subscriptions の `message.groups`・`message.channels` が足されます）。
-2. 「Install App」から再インストールします（`xoxb-...` は変わらないことが多いですが、変わったときは `SLACK_BOT_TOKEN` も更新します）。
+1. Slack アプリを更新します。<https://api.slack.com/apps> でアプリを開き、App Manifest に [slack-app-manifest.yaml](slack-app-manifest.yaml) を貼って保存します（スコープ `groups:history`・`channels:history`・`reactions:write`、Event Subscriptions の `message.groups`・`message.channels`、Interactivity & Shortcuts が有効になり Request URL が `https://line-slack-bridge.ryorei1101.workers.dev/slack/interactions` になります）。手で設定する場合は、「Interactivity & Shortcuts」を On にして、この Request URL を入れます。
+2. Slack の指示が出たら「Install App」から再インストールします（`xoxb-...` は変わらないことが多いですが、変わったときは `SLACK_BOT_TOKEN` も更新します）。
 3. Basic Information の Signing Secret を、GitHub の Secrets に `SLACK_SIGNING_SECRET` として登録します。
 4. デプロイします（`main` へマージ、または Actions から Deploy を手動実行）。Secrets が Worker に同期されます。
 5. Slack アプリの Event Subscriptions で Request URL（`https://line-slack-bridge.ryorei1101.workers.dev/slack/events`）が「Verified」になることを確認します（デプロイ前だと失敗します）。
 6. Bot が `#line-inbox` に入っていることを確認します（グループのチャンネルは Bot が作成済みなので入っています）。
-7. グループのチャンネルに書いて、LINE に届き、✅ が付くことを確認します。
+7. グループのチャンネルに書くと、スレッドに「送信」ボタンが出る（この時点では LINE へ送られない）ことを確認します。「送信」を押して、LINE に届き、✅ が付くことを確認します。
 
 ### 制限
 
 - ファイル・画像は LINE へ送りません（本文だけ送ります）。
-- Slack での編集・削除は LINE へ反映しません。
+- 「送信」を押したあとの Slack での編集・削除は LINE へ反映しません。
+- ボタンは投稿のスレッドに出ます。投稿から 7 日たったスレッドの返信は `#line-inbox` では送り先が分からず送れません。
 - LINE では公式アカウントの名前で表示されます。
 - 送れるのはテキストだけです（絵文字は文字として送られます）。
 

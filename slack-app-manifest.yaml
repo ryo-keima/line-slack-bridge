@@ -20,6 +20,9 @@ settings:
     bot_events:
       - message.groups
       - message.channels
+  interactivity:
+    is_enabled: true
+    request_url: https://line-slack-bridge.ryorei1101.workers.dev/slack/interactions
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false

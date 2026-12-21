@@ -2,8 +2,8 @@ import { verifySlackSignature } from "./crypto";
 import type { Env } from "./env";
 import { slackToLineText } from "./format";
 import { channelTargetKey } from "./group";
-import { checkQuota, pushText } from "./line-send";
 import { ONE_DAY, getJson, seenBefore } from "./kv";
+import { buildDraftBlocks, DRAFT_PROMPT } from "./slack-interactions";
 import { slackCall, threadTargetKey } from "./slack";
 
 // Slack -> LINE. Loop prevention needs no marker: LINE never echoes push messages back as webhook
@@ -31,7 +31,7 @@ interface SlackPayload {
 /** Subtypes that are still ordinary user messages (edits, joins, deletes etc. are not). */
 const ALLOWED_SUBTYPES = new Set(["file_share", "thread_broadcast"]);
 
-const FILES_NOTICE = "（ファイルはLINEに送っていません）";
+export const FILES_NOTICE = "（ファイルはLINEに送っていません）";
 
 export function shouldSendToLine(event: SlackEvent, env: Env): boolean {
   if (event.type !== "message") return false;
@@ -71,7 +71,7 @@ export async function handleSlackEvents(request: Request, env: Env, ctx: Executi
   if (!shouldSendToLine(event, env)) return new Response("ok");
 
   ctx.waitUntil(
-    sendSlackToLine(payload.event_id, event, env).catch((err) => {
+    offerSend(payload.event_id, event, env).catch((err) => {
       console.error("slack->line failed", err);
     }),
   );
@@ -79,13 +79,12 @@ export async function handleSlackEvents(request: Request, env: Env, ctx: Executi
 }
 
 /** LINE push destination (userId / groupId / roomId) for a Slack message, or null when it must not be sent. */
-async function resolveTarget(event: SlackEvent, env: Env): Promise<string | null> {
-  const channel = event.channel as string;
+export async function resolveTarget(env: Env, channel: string, ts: string, threadTs?: string): Promise<string | null> {
   if (channel === env.SLACK_CHANNEL_ID) {
     // Inbox: only replies inside a per-user thread. Top-level messages are not sent.
-    if (!event.thread_ts || event.thread_ts === event.ts) return null;
-    const userId = await env.BRIDGE_KV.get(threadTargetKey(event.thread_ts));
-    if (!userId) console.log("no LINE user for inbox thread", event.thread_ts);
+    if (!threadTs || threadTs === ts) return null;
+    const userId = await env.BRIDGE_KV.get(threadTargetKey(threadTs));
+    if (!userId) console.log("no LINE user for inbox thread", threadTs);
     return userId;
   }
   const target = await getJson<{ type?: string; id?: string }>(env.BRIDGE_KV, channelTargetKey(channel));
@@ -96,37 +95,37 @@ async function resolveTarget(event: SlackEvent, env: Env): Promise<string | null
   return target.id;
 }
 
-async function sendSlackToLine(eventId: string | undefined, event: SlackEvent, env: Env): Promise<void> {
+/** Posting never sends: attach a 送信 button in the message's thread; the LINE push happens on button press. */
+async function offerSend(eventId: string | undefined, event: SlackEvent, env: Env): Promise<void> {
   const channel = event.channel as string;
   const ts = event.ts as string;
   if (eventId && (await seenBefore(env.BRIDGE_KV, `slack-seen:${eventId}`, ONE_DAY))) return;
 
-  const to = await resolveTarget(event, env);
+  const to = await resolveTarget(env, channel, ts, event.thread_ts);
   if (!to) return;
 
   const hasFiles = Array.isArray(event.files) && event.files.length > 0;
   const text = slackToLineText(event.text ?? "");
   const threadTs = event.thread_ts ?? ts;
-  const reply = (replyText: string) =>
-    slackCall(env, "chat.postMessage", { channel, thread_ts: threadTs, text: replyText, unfurl_links: false });
-  const react = (name: string) => slackCall(env, "reactions.add", { channel, timestamp: ts, name });
 
   if (text === "") {
-    if (hasFiles) await reply(FILES_NOTICE);
+    if (hasFiles) {
+      await slackCall(env, "chat.postMessage", { channel, thread_ts: threadTs, text: FILES_NOTICE, unfurl_links: false });
+    }
     return;
   }
 
-  const result = await pushText(env, to, text, eventId ?? `${channel}:${ts}`);
-  if (!result.ok) {
-    console.error("line push failed", result.status, result.message);
-    await react("x");
-    const detail = result.message ? `: ${result.message}` : "";
-    const hint = result.status === 429 ? "（今月の送信上限に達した可能性があります）" : "";
-    await reply(`LINEへの送信に失敗しました（HTTP ${result.status}${detail}）${hint}`);
+  const value = JSON.stringify(event.thread_ts ? { c: channel, ts, t: event.thread_ts } : { c: channel, ts });
+  const res = await slackCall(env, "chat.postMessage", {
+    channel,
+    thread_ts: threadTs,
+    text: DRAFT_PROMPT,
+    blocks: buildDraftBlocks(DRAFT_PROMPT, value),
+    unfurl_links: false,
+  });
+  if (!res.ok) {
+    console.error("draft button post failed", res.error);
     return;
   }
-
-  await react("white_check_mark");
-  if (hasFiles) await reply(FILES_NOTICE);
-  await checkQuota(env);
+  if (res.ts) await env.BRIDGE_KV.put(`draft-button:${channel}:${ts}`, res.ts, { expirationTtl: ONE_DAY * 7 });
 }
