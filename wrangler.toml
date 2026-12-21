@@ -15,7 +15,7 @@ SLACK_OWNER_USER_ID = "CHANGE_ME"
 # (or Cloudflare dashboard > Storage & Databases > KV > Create a namespace)
 [[kv_namespaces]]
 binding = "BRIDGE_KV"
-id = "CHANGE_ME"
+id = "8622335279a24663b6854f93dc4e297b"
 
 [observability]
 enabled = true
