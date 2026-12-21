@@ -8,7 +8,7 @@ SLACK_CHANNEL_ID = "C0CUJB7FUPN"
 
 # Slack member ID (U...) of the owner, invited to each private #line-<group> channel the bridge creates.
 # Slack: your profile > ⋮ > Copy member ID.
-SLACK_OWNER_USER_ID = "CHANGE_ME"
+SLACK_OWNER_USER_ID = "U075DRFCB40"
 
 # Create the namespace once, then replace the id below with the returned id:
 #   npx wrangler kv namespace create line-slack-bridge
