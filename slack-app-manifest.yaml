@@ -11,7 +11,15 @@ oauth_config:
       - chat:write
       - chat:write.customize
       - groups:write
+      - groups:history
+      - channels:history
+      - reactions:write
 settings:
+  event_subscriptions:
+    request_url: https://line-slack-bridge.ryorei1101.workers.dev/slack/events
+    bot_events:
+      - message.groups
+      - message.channels
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false
