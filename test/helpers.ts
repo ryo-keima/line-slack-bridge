@@ -10,6 +10,9 @@ export class MemoryKV {
   async get(key: string): Promise<string | null> {
     return this.store.get(key) ?? null;
   }
+  async delete(key: string): Promise<void> {
+    this.store.delete(key);
+  }
   async put(key: string, value: string, opts?: unknown): Promise<void> {
     this.puts.push({ key, value, opts });
     this.store.set(key, value);
@@ -20,6 +23,7 @@ export function makeEnv(kv: MemoryKV = new MemoryKV()): Env {
   return {
     BRIDGE_KV: kv as unknown as KVNamespace,
     SLACK_CHANNEL_ID: "C0TESTLINE",
+    SLACK_OWNER_USER_ID: "U0OWNER",
     LINE_CHANNEL_SECRET: LINE_SECRET,
     LINE_CHANNEL_ACCESS_TOKEN: "line-access-token",
     SLACK_BOT_TOKEN: "xoxb-test",

@@ -170,10 +170,11 @@ describe("LINE -> Slack", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("ignores group and room sources", async () => {
+  it("ignores sources without a usable ID", async () => {
     const events = [
-      textEvent({ source: { type: "group", groupId: "G1", userId: "U1" } }, "hi", "g1"),
-      textEvent({ source: { type: "room", roomId: "R1", userId: "U1" } }, "hi", "g2"),
+      textEvent({ source: { type: "user" } }, "hi", "g1"),
+      textEvent({ source: { type: "group", userId: "U1" } }, "hi", "g2"),
+      textEvent({ source: { type: "other" } }, "hi", "g3"),
     ];
     const kv = new MemoryKV();
     const res = await send(payload(events), kv);

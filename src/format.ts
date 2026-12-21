@@ -51,3 +51,14 @@ export function formatUnfollow(userId: string): string {
 export function jstDate(epochMs: number): string {
   return new Date(epochMs + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
+
+export function formatMemberJoined(names: string[]): string {
+  return `${names.map(escapeSlack).join("、")} さんがグループに参加しました`;
+}
+
+export function formatMemberLeft(userIds: string[]): string {
+  return `${userIds.map(escapeSlack).join("、")} がグループを抜けました`;
+}
+
+export const BOT_LEFT_TEXT = "公式アカウントがグループから退出しました";
+export const UNKNOWN_MEMBER = "（不明なメンバー）";

@@ -26,6 +26,10 @@ export interface LineEvent {
   source?: LineSource;
   deliveryContext?: { isRedelivery?: boolean };
   message?: LineMessage;
+  /** memberJoined */
+  joined?: { members?: Array<{ type?: string; userId?: string }> };
+  /** memberLeft */
+  left?: { members?: Array<{ type?: string; userId?: string }> };
 }
 
 export interface LineWebhookPayload {

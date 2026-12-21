@@ -1,8 +1,17 @@
 import { verifyLineSignature } from "./crypto";
 import type { Env } from "./env";
-import { formatFollow, formatMessage, formatUnfollow } from "./format";
+import {
+  BOT_LEFT_TEXT,
+  UNKNOWN_MEMBER,
+  formatFollow,
+  formatMemberJoined,
+  formatMemberLeft,
+  formatMessage,
+  formatUnfollow,
+} from "./format";
+import { type Container, connectText, ensureChannel, fallbackPrefix, getGroupName, getMemberProfile, lookupChannel } from "./group";
 import { ONE_DAY, getJson, putJson, seenBefore } from "./kv";
-import { postToSlack } from "./slack";
+import { type SlackPost, postToSlack } from "./slack";
 import type { LineEvent, LineProfile, LineWebhookPayload } from "./types";
 
 const LINE_API = "https://api.line.me/v2/bot";
@@ -46,15 +55,20 @@ async function processEvents(events: LineEvent[], env: Env): Promise<void> {
   }
 }
 
+const USER_EVENTS = new Set(["message", "follow", "unfollow"]);
+const GROUP_EVENTS = new Set(["message", "join", "leave", "memberJoined", "memberLeft"]);
+
 async function processEvent(event: LineEvent, env: Env): Promise<void> {
   const source = event.source;
-  if (source?.type !== "user" || !source.userId) {
-    console.log("ignored non-user source", source?.type, event.type);
+  let container: Container | null = null;
+  if (source?.type === "group" && source.groupId) container = { kind: "group", id: source.groupId };
+  else if (source?.type === "room" && source.roomId) container = { kind: "room", id: source.roomId };
+  else if (source?.type !== "user" || !source.userId) {
+    console.log("ignored unsupported source", source?.type, event.type);
     return;
   }
-  const userId = source.userId;
 
-  if (event.type !== "message" && event.type !== "follow" && event.type !== "unfollow") {
+  if (!(container ? GROUP_EVENTS : USER_EVENTS).has(event.type)) {
     console.log("ignored event type", event.type);
     return;
   }
@@ -66,6 +80,12 @@ async function processEvent(event: LineEvent, env: Env): Promise<void> {
 
   const timestampMs = typeof event.timestamp === "number" ? event.timestamp : Date.now();
 
+  if (container) {
+    await processGroupEvent(event, container, env, timestampMs);
+    return;
+  }
+
+  const userId = source!.userId as string;
   if (event.type === "unfollow") {
     // A blocked user's profile can no longer be fetched; only a cached one is used.
     const cached = await getJson<LineProfile>(env.BRIDGE_KV, profileKey(userId));
@@ -88,6 +108,73 @@ async function processEvent(event: LineEvent, env: Env): Promise<void> {
     text,
     timestampMs,
   });
+}
+
+interface Destination {
+  channel: string;
+  /** Text prepended to posts that had to fall back to the inbox. */
+  prefix: string;
+  created: boolean;
+  groupName?: string;
+}
+
+/** The group's own channel (created on demand), or the inbox with a prefix when that is impossible. */
+async function resolveDestination(env: Env, c: Container): Promise<Destination> {
+  const r = await ensureChannel(env, c);
+  if (r.channel) return { channel: r.channel, prefix: "", created: r.created, groupName: r.groupName };
+  const prefix =
+    r.failure === "locked"
+      ? `${fallbackPrefix(c, r.groupName)}（チャンネル作成中のためここに転送）`
+      : fallbackPrefix(c, r.groupName);
+  return { channel: env.SLACK_CHANNEL_ID, prefix, created: false, groupName: r.groupName };
+}
+
+async function processGroupEvent(event: LineEvent, c: Container, env: Env, timestampMs: number): Promise<void> {
+  const opts = (channel: string) => ({ channel, threaded: false });
+
+  if (event.type === "leave") {
+    // Keep the mapping; only report into the existing channel (no channel is created just to say goodbye).
+    const channel = await lookupChannel(env, c);
+    if (channel) await postToSlack(env, { text: BOT_LEFT_TEXT, timestampMs }, opts(channel));
+    else console.log("leave from unmapped group", c.id);
+    return;
+  }
+
+  const dest = await resolveDestination(env, c);
+  const post = (post: SlackPost) => postToSlack(env, { ...post, text: dest.prefix + post.text }, opts(dest.channel));
+
+  switch (event.type) {
+    case "join": {
+      if (dest.created) return; // ensureChannel already posted the connect message
+      const groupName = dest.groupName ?? (c.kind === "group" ? await getGroupName(env, c.id) : undefined);
+      await post({ text: connectText(c, groupName), timestampMs });
+      return;
+    }
+    case "memberJoined": {
+      const members = (event.joined?.members ?? []).filter((m) => m.userId);
+      if (members.length === 0) return;
+      const names = await Promise.all(members.map(async (m) => (await getMemberProfile(env, c, m.userId as string)).displayName));
+      await post({ text: formatMemberJoined(names), timestampMs });
+      return;
+    }
+    case "memberLeft": {
+      const ids = (event.left?.members ?? []).flatMap((m) => (m.userId ? [m.userId] : []));
+      if (ids.length === 0) return;
+      await post({ text: formatMemberLeft(ids), timestampMs });
+      return;
+    }
+    default: {
+      // message; userId can be missing in groups.
+      const userId = event.source?.userId;
+      const profile = userId ? await getMemberProfile(env, c, userId) : { displayName: UNKNOWN_MEMBER, pictureUrl: undefined };
+      await post({
+        name: profile.displayName,
+        iconUrl: profile.pictureUrl,
+        text: formatMessage(event.message ?? { type: "unknown" }),
+        timestampMs,
+      });
+    }
+  }
 }
 
 function profileKey(userId: string): string {
