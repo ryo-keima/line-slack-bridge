@@ -93,7 +93,8 @@ export interface EnsureResult {
   failure?: "locked" | "create_failed";
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Injectable so tests can wait deterministically without timers. */
+export const lockTiming = { sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) };
 
 export async function lookupChannel(env: Env, c: Container): Promise<string | null> {
   return env.BRIDGE_KV.get(mappingKey(c));
@@ -108,7 +109,7 @@ export async function ensureChannel(env: Env, c: Container): Promise<EnsureResul
   // Best-effort lock: KV is not atomic, but this absorbs bursts of events from the same group.
   if ((await kv.get(lockKey(c))) !== null) {
     for (let i = 0; i < LOCK_WAIT_TRIES; i++) {
-      await sleep(LOCK_WAIT_MS);
+      await lockTiming.sleep(LOCK_WAIT_MS);
       const mapped = await lookupChannel(env, c);
       if (mapped) return { channel: mapped, created: false };
     }
