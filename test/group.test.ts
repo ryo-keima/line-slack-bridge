@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { channelBaseName, channelNameAttempt, slugify } from "../src/group";
+import { channelBaseName, channelNameAttempt, lockTiming, slugify } from "../src/group";
 import worker from "../src/index";
 import { MemoryKV, makeCtx, makeEnv, signLine, stubFetch } from "./helpers";
 
@@ -70,16 +70,9 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => {
-  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
-
-/** Lets real async work (crypto, mocked fetch) settle, then advances the fake setTimeout clock. */
-async function tick(ms: number) {
-  await new Promise((r) => setImmediate(r));
-  await vi.advanceTimersByTimeAsync(ms);
-}
 
 const slackCalls = (method?: string) => calls.filter((c) => c.url.startsWith("https://slack.com/api/") && (!method || c.url.endsWith(method)));
 const body = (c: { body?: string }) => JSON.parse(c.body as string) as Record<string, unknown>;
@@ -226,29 +219,25 @@ describe("group messages", () => {
   });
 
   it("waits for another creator holding the lock and uses its mapping", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout"] });
     const kv = new MemoryKV();
     kv.store.set("line-group-creating:Cgroup0000000001", "1");
-    const done = send([msg("x")], kv);
-    await tick(1000);
-    kv.store.set("line-group-channel:Cgroup0000000001", "CWINNER");
-    await tick(1000);
-    await done;
+    const sleep = vi.spyOn(lockTiming, "sleep").mockImplementation(async () => {
+      kv.store.set("line-group-channel:Cgroup0000000001", "CWINNER");
+    });
+    await send([msg("x")], kv);
+    expect(sleep).toHaveBeenCalledTimes(1);
     expect(slackCalls("conversations.create")).toHaveLength(0);
     expect(posts()).toHaveLength(1);
     expect(posts()[0].channel).toBe("CWINNER");
   });
 
   it("falls back to the inbox with a note when the lock never clears", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout"] });
     const kv = new MemoryKV();
     kv.store.set("line-group-creating:Cgroup0000000001", "1");
-    let finished = false;
-    const done = send([msg("x")], kv).then(() => {
-      finished = true;
-    });
-    for (let i = 0; i < 50 && !finished; i++) await tick(1000);
-    await done;
+    const sleep = vi.spyOn(lockTiming, "sleep").mockResolvedValue(undefined);
+    await send([msg("x")], kv);
+    expect(sleep).toHaveBeenCalledTimes(3);
+    expect(sleep.mock.calls.every(([ms]) => ms === 1000)).toBe(true);
     expect(slackCalls("conversations.create")).toHaveLength(0);
     expect(posts()).toHaveLength(1);
     expect(posts()[0].channel).toBe("C0TESTLINE");

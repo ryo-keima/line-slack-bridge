@@ -2,7 +2,7 @@
 
 KNOXIA の LINE 公式アカウント（Messaging API）に届いたメッセージを、Slack へ転送する Cloudflare Worker です。LINE グループ（取引先ごと）は、グループごとに専用の非公開チャンネル `#line-<グループ名>` を自動で作って転送します。1 対 1 のトークは `#line-inbox` へ転送します。
 
-- 転送は一方向（LINE → Slack）です。LINE への自動返信・送信は一切しません（LINE の送信 API を呼びません）。返信は LINE Official Account Manager のチャット（手動）で行います。
+- 転送の基本は LINE → Slack です。LINE への自動返信は一切しません。LINE へ送るのは、オーナーが Slack で明示的に書いたメッセージだけです（下記「Slack から LINE へ送る」）。それ以外の返信は LINE Official Account Manager のチャット（手動）でも行えます。
 - 設計の詳細は [docs/DESIGN.md](docs/DESIGN.md) を参照してください。
 
 ## 仕組み
@@ -16,6 +16,7 @@ LINE グループ ─▶        〃                                   │       
 | エンドポイント | 用途 |
 | --- | --- |
 | `POST /line/webhook` | LINE Webhook を受け取り Slack へ転送 |
+| `POST /slack/events` | Slack Events API。オーナーの投稿を LINE へ送る |
 | `GET /health` | ヘルスチェック（`ok`） |
 
 - 表示: `表示名（LINE）` として、LINE のプロフィール画像つきで投稿します。プロフィールが取れないときは userId を名前にします。
@@ -52,7 +53,7 @@ npx wrangler kv namespace create line-slack-bridge
 3. 「Install to Workspace」でインストールし、`Bot User OAuth Token`（`xoxb-...`）を控えます。
 4. `#line-inbox` にアプリを招待します: `/invite @LINE Bridge`
 
-必要なスコープは `chat:write`、`chat:write.customize`（送り主の名前・アイコンで投稿するため）、`groups:write`（グループごとの非公開チャンネルの作成と招待）です。公開チャンネルは作らないので `channels:manage` は不要です。Events API は使いません。`groups:write` を足したときは、アプリを再インストールして `xoxb-...` が有効なことを確認してください。
+必要なスコープは `chat:write`、`chat:write.customize`（送り主の名前・アイコンで投稿するため）、`groups:write`（グループごとの非公開チャンネルの作成と招待）です。公開チャンネルは作らないので `channels:manage` は不要です。Slack → LINE のために `groups:history`・`channels:history`・`reactions:write` と Events API も使います（次節）。スコープを足したときは、アプリを再インストールして `xoxb-...` が有効なことを確認してください。
 
 #### オーナーの Slack メンバー ID
 
@@ -71,7 +72,7 @@ LINE Developers コンソールの Messaging API チャネルで次を控えま�
 
 ### 4. GitHub にシークレットを登録する
 
-Settings > Secrets and variables > Actions に次の 5 つを登録します。
+Settings > Secrets and variables > Actions に次の 6 つを登録します。
 
 | 名前 | 値 |
 | --- | --- |
@@ -80,6 +81,7 @@ Settings > Secrets and variables > Actions に次の 5 つを登録します。
 | `LINE_CHANNEL_SECRET` | 手順 3 のチャネルシークレット |
 | `LINE_CHANNEL_ACCESS_TOKEN` | 手順 3 のチャネルアクセストークン |
 | `SLACK_BOT_TOKEN` | 手順 2 の `xoxb-...` |
+| `SLACK_SIGNING_SECRET` | Slack アプリの Basic Information > Signing Secret（Slack → LINE を使うとき） |
 
 Settings > Environments に `production` を作ります。Required reviewers を設定すると、デプロイを承認制にできます。
 
@@ -102,10 +104,51 @@ Settings > Environments に `production` を作ります。Required reviewers �
 3. 公式アカウントを LINE グループに招待します。`#line-<グループ名>` が自動で作られ（オーナーが招待され）、「LINEグループ「◯◯」をつなぎました」と投稿されることを確認します。グループで送ったメッセージが、そのチャンネルに最上位の投稿として届くことも確認します。
 4. 問題があれば Cloudflare ダッシュボードの Worker のログ（または `npx wrangler tail`）を確認します。
 
+## Slack から LINE へ送る
+
+オーナー（`SLACK_OWNER_USER_ID`）が Slack に書いたメッセージを、LINE の Push API（`POST /v2/bot/message/push`）で送ります。LINE 側では公式アカウント（KNOXIA）の発言として表示され、オーナー個人の名前にはなりません。
+
+### 仕組み
+
+- Slack の Events API が `POST /slack/events` を呼びます。`X-Slack-Signature`（v0、`SLACK_SIGNING_SECRET`）を検証し、5 分より古い・先のタイムスタンプは 401 です。`url_verification` には challenge を返します。`X-Slack-Retry-Num` 付きの再送は無視します。
+- 送る条件は、`message` イベントで、`bot_id` が無く、`subtype` が無い（ファイル付きの `file_share` は可）、かつ投稿者が `SLACK_OWNER_USER_ID` であることです。このWorker 自身の投稿・編集・参加通知・オーナー以外の投稿は送りません。
+- 送り先:
+  - グループ / ルームのチャンネル（`#line-<グループ名>`）: そのグループへ送ります。スレッドの返信も同じグループへ送ります。対応は KV `slack-channel-target:{channelId}` → `{type: "group"|"room", id}`（TTL なし）で持ちます。チャンネル作成時に保存し、すでにある対応は、次にそのグループのメッセージが届いたときに自動で補います。
+  - `#line-inbox`: ユーザーごとのスレッドへの返信だけ、その人へ 1 対 1 で送ります（KV `slack-thread-target:{親のts}` → userId、7 日）。最上位の投稿は送りません。親投稿から 7 日たったスレッドには送れません。
+  - 対応のないチャンネルは何もしません（ログのみ）。
+- 本文: Slack の記法を平文にして送ります。`<url|表示>` は `表示 (url)`、`<url>` は `url`、`&amp; &lt; &gt;` は元の文字へ戻します。`<@U...>` のメンションはそのままです。5,000 文字を超えた分は「…」で切ります。
+- 結果の表示: 送れたら Slack のメッセージに ✅（`white_check_mark`）を付けます。失敗したら ❌（`x`）を付け、スレッドに LINE のステータスとメッセージ（例: 429 は今月の上限）を返信します。ファイル付きの投稿は、本文だけ送り、スレッドに「（ファイルはLINEに送っていません）」と返信します。
+- 二重送信の防止: Slack の `event_id` から決めた UUID を `X-Line-Retry-Key` に付けます（同じイベントが再送されても LINE が 1 通しか送りません）。KV `slack-seen:{event_id}`（1 日）でも重複を除きます。
+- ループしない理由: LINE は Push API で送ったメッセージを Webhook に返しません。また、このWorker の Slack 投稿は `bot_id` 付きなので、Slack → LINE では無視します。目印の保存は要りません。
+- 送信数の確認: 送れるたびに `GET /v2/bot/message/quota` と `.../quota/consumption` を見ます。上限のあるプランで今月の送信数が 80% 以上になったら、`#line-inbox` に「LINEの送信数が今月 {使用}/{上限} 通になりました」を月に 1 回だけ投稿します（KV `line-quota-warned:{YYYY-MM}`、日本時間、40 日。投稿済みの月は API を呼びません）。
+
+### 通数の注意
+
+- Push は月の通数に数えられます。無料プラン（コミュニケーションプラン）は月 200 通までです。
+- グループへの 1 回の送信は、グループの人数ぶんの通数です（5 人なら 5 通）。取引先のグループへ頻繁に送ると、すぐ上限に届きます。
+- 上限を超えると LINE が 429 を返します。有料プラン（ライト: 月 5,000 円・5,000 通）への変更を検討してください。
+
+### セットアップ
+
+1. Slack アプリを更新します。<https://api.slack.com/apps> でアプリを開き、App Manifest に [slack-app-manifest.yaml](slack-app-manifest.yaml) を貼って保存します（スコープ `groups:history`・`channels:history`・`reactions:write` と Event Subscriptions の `message.groups`・`message.channels` が足されます）。
+2. 「Install App」から再インストールします（`xoxb-...` は変わらないことが多いですが、変わったときは `SLACK_BOT_TOKEN` も更新します）。
+3. Basic Information の Signing Secret を、GitHub の Secrets に `SLACK_SIGNING_SECRET` として登録します。
+4. デプロイします（`main` へマージ、または Actions から Deploy を手動実行）。Secrets が Worker に同期されます。
+5. Slack アプリの Event Subscriptions で Request URL（`https://line-slack-bridge.ryorei1101.workers.dev/slack/events`）が「Verified」になることを確認します（デプロイ前だと失敗します）。
+6. Bot が `#line-inbox` に入っていることを確認します（グループのチャンネルは Bot が作成済みなので入っています）。
+7. グループのチャンネルに書いて、LINE に届き、✅ が付くことを確認します。
+
+### 制限
+
+- ファイル・画像は LINE へ送りません（本文だけ送ります）。
+- Slack での編集・削除は LINE へ反映しません。
+- LINE では公式アカウントの名前で表示されます。
+- 送れるのはテキストだけです（絵文字は文字として送られます）。
+
 ## GitHub Actions
 
 - Pull Request と `main` への push で CI（`npm run typecheck`・`npm test`）が走ります（`.github/workflows/ci.yml`）。
-- `main` への push で本番にデプロイします（`.github/workflows/deploy.yml`）。`SLACK_OWNER_USER_ID` は `wrangler.toml` の vars なので、シークレットではありません。デプロイ時に 3 つの Worker シークレットを GitHub から同期するため、シークレットを変えるときは GitHub 側の値を更新して Deploy を再実行します。
+- `main` への push で本番にデプロイします（`.github/workflows/deploy.yml`）。`SLACK_OWNER_USER_ID` は `wrangler.toml` の vars なので、シークレットではありません。デプロイ時に 4 つの Worker シークレットを GitHub から同期するため、シークレットを変えるときは GitHub 側の値を更新して Deploy を再実行します。
 
 ## 開発
 
@@ -117,7 +160,7 @@ npm run dev      # wrangler dev（.dev.vars.example を .dev.vars にコピー�
 
 ## 制限事項
 
-- LINE への返信は転送しません。Slack から LINE へは送れません（LINE 側で手動返信します）。
+- LINE への自動返信はしません。Slack から LINE へはオーナーの投稿だけ送れます（制限は「Slack から LINE へ送る」を参照）。
 - 画像・動画・音声・ファイルの実体は転送せず、「（画像が届きました）」のように種別だけを通知します。
 - 自動作成するチャンネルは非公開のみです。グループ名を後から変えても、チャンネル名は変わりません（対応は groupId で持ちます）。チャンネルを消した・アーカイブした場合は、KV の `line-group-channel:{groupId}` を削除すると作り直します。
 - 同じグループの同時着信によるチャンネルの二重作成は、KV のロックでのベストエフォートです。

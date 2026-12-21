@@ -18,6 +18,8 @@ export interface Container {
 }
 
 export const mappingKey = (c: Container) => `line-group-channel:${c.id}`;
+/** Reverse mapping: Slack channel ID -> {type, id} of the LINE group/room (no TTL). Used for Slack -> LINE. */
+export const channelTargetKey = (channelId: string) => `slack-channel-target:${channelId}`;
 const lockKey = (c: Container) => `line-group-creating:${c.id}`;
 const gprofileKey = (c: Container, userId: string) => `line-gprofile:${c.id}:${userId}`;
 
@@ -93,10 +95,20 @@ export interface EnsureResult {
   failure?: "locked" | "create_failed";
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Injectable so tests can wait deterministically without timers. */
+export const lockTiming = { sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) };
 
+export async function putChannelTarget(env: Env, c: Container, channel: string): Promise<void> {
+  await env.BRIDGE_KV.put(channelTargetKey(channel), JSON.stringify({ type: c.kind, id: c.id }));
+}
+
+/** Channel mapped to the group. Mappings stored before the reverse key existed get it written here (self-heal). */
 export async function lookupChannel(env: Env, c: Container): Promise<string | null> {
-  return env.BRIDGE_KV.get(mappingKey(c));
+  const channel = await env.BRIDGE_KV.get(mappingKey(c));
+  if (channel && (await env.BRIDGE_KV.get(channelTargetKey(channel))) === null) {
+    await putChannelTarget(env, c, channel);
+  }
+  return channel;
 }
 
 /** Returns the group's channel, creating it (private, owner invited, connect message posted) when needed. */
@@ -108,7 +120,7 @@ export async function ensureChannel(env: Env, c: Container): Promise<EnsureResul
   // Best-effort lock: KV is not atomic, but this absorbs bursts of events from the same group.
   if ((await kv.get(lockKey(c))) !== null) {
     for (let i = 0; i < LOCK_WAIT_TRIES; i++) {
-      await sleep(LOCK_WAIT_MS);
+      await lockTiming.sleep(LOCK_WAIT_MS);
       const mapped = await lookupChannel(env, c);
       if (mapped) return { channel: mapped, created: false };
     }
@@ -142,6 +154,7 @@ export async function ensureChannel(env: Env, c: Container): Promise<EnsureResul
     }
 
     await kv.put(mappingKey(c), channel);
+    await putChannelTarget(env, c, channel);
     await slackCall(env, "chat.postMessage", { channel, text: connectText(c, groupName) });
     return { channel, created: true, groupName };
   } finally {

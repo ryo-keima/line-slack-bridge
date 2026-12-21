@@ -1,9 +1,10 @@
 # line-slack-bridge 設計
 
-KNOXIA の LINE 公式アカウント（Messaging API）に届いたメッセージを Slack に転送する（1 対 1 は #line-inbox、グループは #line-<グループ名> を自動作成） Cloudflare Worker。一方向（LINE → Slack）のみで、LINE への自動返信・送信は一切しない。
+KNOXIA の LINE 公式アカウント（Messaging API）に届いたメッセージを Slack に転送する（1 対 1 は #line-inbox、グループは #line-<グループ名> を自動作成） Cloudflare Worker。主に LINE → Slack。LINE への自動返信はしない。LINE へ送るのは、オーナー（SLACK_OWNER_USER_ID）が Slack に書いたメッセージだけ（下記「Slack → LINE」）。
 
 ## エンドポイント
 - POST /line/webhook … LINE Webhook
+- POST /slack/events … Slack Events API（Slack → LINE）
 - GET /health … "ok"
 - それ以外は 404
 
@@ -38,8 +39,17 @@ KNOXIA の LINE 公式アカウント（Messaging API）に届いたメッセー
 ## 設定
 - vars: SLACK_CHANNEL_ID, SLACK_OWNER_USER_ID（どちらもプレースホルダ `CHANGE_ME`）
 - KV: BRIDGE_KV（id はプレースホルダ。作り方は wrangler.toml のコメントと README）
-- secrets: LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN, SLACK_BOT_TOKEN（GitHub Secrets からデプロイ時に同期）
+- secrets: LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET（GitHub Secrets からデプロイ時に同期）
+
+## Slack → LINE
+- `POST /slack/events`: `X-Slack-Signature`（v0、SLACK_SIGNING_SECRET、±5 分）を検証。url_verification は challenge を返す。`X-Slack-Retry-Num` は無視。
+- 対象: `message` で `bot_id` なし・`subtype` なし（`file_share` / `thread_broadcast` は可）・投稿者が SLACK_OWNER_USER_ID。
+- 宛先: グループのチャンネルは KV `slack-channel-target:{channelId}` = `{type, id}`（TTL なし。チャンネル作成時に保存、既存の対応は LINE → Slack の処理で自己修復）。#line-inbox はスレッド返信のみ、KV `slack-thread-target:{親ts}` = userId（7 日。親投稿時に保存）。それ以外は無視。
+- 送信: `POST /v2/bot/message/push`、`X-Line-Retry-Key` は event_id の SHA-256 から作る UUID。409 は成功扱い。重複防止は KV `slack-seen:{event_id}`（1 日）。本文は mrkdwn を平文化（5000 文字まで）。
+- 結果: 成功は `white_check_mark`、失敗は `x` ＋ スレッドにステータス。ファイル付きは本文だけ送り、スレッドに通知。
+- ループ防止: LINE は Push を Webhook に返さず、Worker の Slack 投稿は bot_id 付きで無視されるため、目印は不要。
+- 送信数: 成功のたびに quota / consumption を取得し、上限ありで 80% 以上なら #line-inbox に月 1 回（KV `line-quota-warned:{YYYY-MM}`、JST、40 日）通知。
 
 ## 構成
-src/index.ts（ルーティング）, src/line.ts（Webhook 処理・プロフィール）, src/group.ts（グループのチャンネル作成・対応・メンバープロフィール）, src/slack.ts（Slack API・投稿・スレッド）, src/format.ts（本文整形）, src/crypto.ts（HMAC・定数時間比較）, src/kv.ts, src/types.ts, src/env.ts。
+src/index.ts（ルーティング）, src/line.ts（Webhook 処理・プロフィール）, src/group.ts（グループのチャンネル作成・対応・メンバープロフィール）, src/slack.ts（Slack API・投稿・スレッド）, src/slack-events.ts（Slack → LINE の受け口・送り先の解決）, src/line-send.ts（LINE Push・送信数の警告）, src/format.ts（本文整形）, src/crypto.ts（HMAC・定数時間比較）, src/kv.ts, src/types.ts, src/env.ts。
 test/ は vitest。fetch と KV はモック。

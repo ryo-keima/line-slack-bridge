@@ -8,4 +8,6 @@ export interface Env {
   LINE_CHANNEL_SECRET: string;
   LINE_CHANNEL_ACCESS_TOKEN: string;
   SLACK_BOT_TOKEN: string;
+  /** Slack app Signing Secret; verifies POST /slack/events (Slack -> LINE). */
+  SLACK_SIGNING_SECRET: string;
 }

@@ -1,8 +1,9 @@
 import { vi } from "vitest";
-import { bytesToBase64, hmacSha256 } from "../src/crypto";
+import { bytesToBase64, bytesToHex, hmacSha256 } from "../src/crypto";
 import type { Env } from "../src/env";
 
 export const LINE_SECRET = "secret123";
+export const SLACK_SECRET = "slack-signing-secret";
 
 export class MemoryKV {
   store = new Map<string, string>();
@@ -27,6 +28,7 @@ export function makeEnv(kv: MemoryKV = new MemoryKV()): Env {
     LINE_CHANNEL_SECRET: LINE_SECRET,
     LINE_CHANNEL_ACCESS_TOKEN: "line-access-token",
     SLACK_BOT_TOKEN: "xoxb-test",
+    SLACK_SIGNING_SECRET: SLACK_SECRET,
   };
 }
 
@@ -72,4 +74,8 @@ export function stubFetch(handler: Handler) {
 
 export async function signLine(body: string, secret = LINE_SECRET): Promise<string> {
   return bytesToBase64(await hmacSha256(secret, body));
+}
+
+export async function signSlack(body: string, timestamp: string, secret = SLACK_SECRET): Promise<string> {
+  return `v0=${bytesToHex(await hmacSha256(secret, `v0:${timestamp}:${body}`))}`;
 }
