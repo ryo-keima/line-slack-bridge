@@ -4,6 +4,10 @@ import { ONE_DAY } from "./kv";
 
 const SLACK_API = "https://slack.com/api";
 const THREAD_TTL = ONE_DAY * 2;
+const THREAD_TARGET_TTL = ONE_DAY * 7;
+
+/** KV key: inbox thread parent ts -> LINE userId (for Slack -> LINE replies). */
+export const threadTargetKey = (ts: string) => `slack-thread-target:${ts}`;
 
 export interface SlackPost {
   /** Sender's LINE user ID; only used for per-day threading in the inbox. */
@@ -76,6 +80,7 @@ export async function postToSlack(env: Env, post: SlackPost, opts: PostOptions =
   }
   if (threadKey && !threadTs && data.ts) {
     await env.BRIDGE_KV.put(threadKey, data.ts, { expirationTtl: THREAD_TTL });
+    if (post.userId) await env.BRIDGE_KV.put(threadTargetKey(data.ts), post.userId, { expirationTtl: THREAD_TARGET_TTL });
   }
   return true;
 }

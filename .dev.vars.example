@@ -3,3 +3,4 @@
 LINE_CHANNEL_SECRET=dummy-line-channel-secret
 LINE_CHANNEL_ACCESS_TOKEN=dummy-line-channel-access-token
 SLACK_BOT_TOKEN=xoxb-dummy-bot-token
+SLACK_SIGNING_SECRET=dummy-slack-signing-secret

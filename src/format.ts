@@ -62,3 +62,21 @@ export function formatMemberLeft(userIds: string[]): string {
 
 export const BOT_LEFT_TEXT = "公式アカウントがグループから退出しました";
 export const UNKNOWN_MEMBER = "（不明なメンバー）";
+
+/** LINE text message limit (characters). */
+export const LINE_TEXT_MAX = 5000;
+
+/** Convert Slack mrkdwn into plain text for LINE. `<@U..>` mentions are left as they are. */
+export function slackToLineText(input: string): string {
+  const converted = input.replace(/<([^<>|]+)(?:\|([^<>]*))?>/g, (whole, target: string, label?: string) => {
+    if (target.startsWith("@")) return whole;
+    if (target.startsWith("#")) return `#${label || target.slice(1)}`;
+    if (target.startsWith("!")) return label || `@${target.slice(1).split("^")[0]}`;
+    if (!label || label === target) return target;
+    if (target === `mailto:${label}`) return label;
+    return `${label} (${target})`;
+  });
+  const text = converted.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim();
+  const chars = Array.from(text);
+  return chars.length > LINE_TEXT_MAX ? `${chars.slice(0, LINE_TEXT_MAX - 1).join("")}…` : text;
+}

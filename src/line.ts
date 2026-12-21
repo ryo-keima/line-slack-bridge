@@ -16,8 +16,8 @@ import type { LineEvent, LineProfile, LineWebhookPayload } from "./types";
 
 const LINE_API = "https://api.line.me/v2/bot";
 
-// NOTE: this Worker only reads from LINE. It never calls a LINE send API (reply/push),
-// so nothing is ever sent back to the customer automatically.
+// NOTE: this handler only reads from LINE. LINE is written to only by the owner's explicit
+// Slack messages (see slack-events.ts); nothing is ever sent back to a customer automatically.
 
 export async function handleLineWebhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   // The signature covers the raw bytes, so verify before any JSON parsing.
