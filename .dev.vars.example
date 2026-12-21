@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local `wrangler dev`. Never commit real values.
+# Production secrets are synced from GitHub Actions secrets on deploy.
+LINE_CHANNEL_SECRET=dummy-line-channel-secret
+LINE_CHANNEL_ACCESS_TOKEN=dummy-line-channel-access-token
+SLACK_BOT_TOKEN=xoxb-dummy-bot-token
